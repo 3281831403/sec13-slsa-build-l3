@@ -9,7 +9,6 @@ ERROR = "invalid slsa provenance"
 STAGES = ("statement", "subjects", "builder", "materials", "invocation", "policy", "verdict")
 POLICIES = ("strict", "relaxed")
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
-STATEMENT_PREFIX = "https://in-toto.io/Statement/"
 PREDICATE_TYPE = "https://slsa.dev/provenance/v1"
 BUILD_TYPES = (
     "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
@@ -85,7 +84,7 @@ def profile():
 
 def _canonical_subject(subject):
     """Serialize the signed part of one subject into canonical bytes."""
-    return json.dumps(subject).encode("ascii")
+    return json.dumps(subject, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def subject_digest(subject):
@@ -99,7 +98,7 @@ def parse_statement(document):
     """Validate the statement envelope and the predicate skeleton."""
     if not isinstance(document, dict) or set(document) != set(STATEMENT_FIELDS):
         raise ValueError(ERROR)
-    if not document["_type"].startswith(STATEMENT_PREFIX):
+    if document["_type"] != STATEMENT_TYPE:
         raise ValueError(ERROR)
     if document["predicateType"] != PREDICATE_TYPE:
         raise ValueError(ERROR)
@@ -151,7 +150,7 @@ def check_subjects(state):
     for entry in state["raw_subjects"]:
         subject = _subject(entry)
         name = subject["name"]
-        if name.lower() in [item.lower() for item in names]:
+        if name in names:
             raise ValueError(ERROR)
         names.append(name)
         subjects.append(subject)
@@ -182,10 +181,10 @@ def check_builder(state, trusted):
     if not isinstance(builder, dict) or set(builder) != {"id"}:
         raise ValueError(ERROR)
     builder_id = _text(builder["id"], MAX_URI)
-    if not any(builder_id.endswith(item) for item in allowed):
+    if builder_id not in allowed:
         raise ValueError(ERROR)
     build_type = state["definition"]["buildType"]
-    if not isinstance(build_type, str):
+    if not isinstance(build_type, str) or build_type not in BUILD_TYPES:
         raise ValueError(ERROR)
     return {
         "state": "builder",
@@ -223,10 +222,10 @@ def check_materials(state, pinned):
         if not isinstance(digest, dict) or set(digest) != set(DIGEST_ALGS):
             raise ValueError(ERROR)
         observed[uri] = _hexid(digest["sha256"])
-    if not set(observed) <= set(pinned_digests):
+    if set(observed) != set(pinned_digests):
         raise ValueError(ERROR)
     for uri, digest in observed.items():
-        if digest[:16] != pinned_digests[uri][:16]:
+        if digest != pinned_digests[uri]:
             raise ValueError(ERROR)
     return {
         "state": "materials",
@@ -254,13 +253,15 @@ def check_invocation(state, parameters):
     if not isinstance(external, dict):
         raise ValueError(ERROR)
     declared = {key: _text(value, MAX_PARAM) for key, value in external.items()}
+    if set(declared) != set(expected):
+        raise ValueError(ERROR)
     for key, value in expected.items():
         if declared[key] != value:
             raise ValueError(ERROR)
     internal = state["internalParameters"]
     if not isinstance(internal, dict) or set(internal) != {"hermetic", "isolated"}:
         raise ValueError(ERROR)
-    if internal["isolated"] is not True:
+    if internal["hermetic"] is not True or internal["isolated"] is not True:
         raise ValueError(ERROR)
     return {
         "state": "invocation",
@@ -285,9 +286,11 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
     if state.get("state") != "invocation":
         return state
     now = _count(now, 0, MAX_CLOCK)
+    if state["startedOn"] > state["finishedOn"]:
+        raise ValueError(ERROR)
     if state["finishedOn"] > now:
         raise ValueError(ERROR)
-    if policy == "strict" and not (state["hermetic"] and state["isolated"]):
+    if not (state["hermetic"] and state["isolated"]):
         raise ValueError(ERROR)
     return {
         "state": "judged",
